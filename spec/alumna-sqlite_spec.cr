@@ -3,8 +3,8 @@ require "./spec_helper"
 require "../src/alumna-sqlite"
 require "db"
 
-DB_PATH   = "sqlite3://./alumna_test.db"
-SHARED_DB = DB.open(DB_PATH)
+FILE_PATH = "./alumna_test.db"
+SHARED_DB = DB.open("sqlite3://" + FILE_PATH)
 
 Alumna::Testing::AdapterSuite.run("Alumna::SqliteAdapter") do
   # Completely wipe and recreate the table before EVERY test
@@ -33,4 +33,8 @@ Alumna::Testing::AdapterSuite.run("Alumna::SqliteAdapter") do
     .int("view_count", required: false).nullable("metadata", required: false)
 
   Alumna::SqliteAdapter.new(SHARED_DB, "adapter_test", schema)
+end
+
+Spec.after_suite do
+  File.delete(FILE_PATH) if File.exists?(FILE_PATH)
 end
