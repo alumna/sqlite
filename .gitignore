@@ -10,3 +10,6 @@
 
 # Shard Overrides
 shard.override.yml
+
+# Ignores the test db
+alumna_test.db
