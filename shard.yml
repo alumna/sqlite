@@ -1,0 +1,15 @@
+name: alumna-sqlite
+version: 0.1.0
+
+dependencies:
+  alumna:
+    github: alumna/backend
+  sqlite3:
+    github: crystal-lang/crystal-sqlite3
+
+authors:
+  - Paulo Coghi <paulo@airsailer.io>
+
+crystal: '>= 1.20.2'
+
+license: MIT
