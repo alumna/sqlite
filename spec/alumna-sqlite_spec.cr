@@ -30,7 +30,7 @@ Alumna::Testing::AdapterSuite.run("Alumna::SqliteAdapter") do
     .int("score").float("price").int("order_index").str("category").bool("is_published").bytes("blob")
     .str("title", required: false).str("sequence", required: false)
     .str("first_name", required: false).str("last_name", required: false)
-    .int("view_count", required: false).nullable("metadata", required: false)
+    .int("view_count", required: false).any("metadata", nullable: true, required: false)
 
   Alumna::SqliteAdapter.new(SHARED_DB, "adapter_test", schema)
 end

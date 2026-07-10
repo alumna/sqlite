@@ -20,18 +20,51 @@ module Alumna
 
       # Pre-compute static SQL components at boot to completely eliminate
       # string allocations on standard GET, UPDATE, and DELETE requests.
-      cols = @sch.field_names.to_a
+
+      # Use .fields.map(&.name) since field_names Set was removed in Alumna v0.5.5
+      cols = @sch.fields.map(&.name)
       cols.unshift("id") unless cols.includes?("id")
       @select_all_sql = cols.join(", ")
 
       @fetch_by_id_sql = "SELECT #{@select_all_sql} FROM #{@table_name} WHERE id = ? LIMIT 1"
       @delete_sql = "DELETE FROM #{@table_name} WHERE id = ?"
 
-      @columns_to_update = @sch.field_names.reject { |f| f == "id" }.to_a
+      @columns_to_update = cols.reject { |f| f == "id" }
       set_clause = @columns_to_update.map { |c| "#{c} = ?" }.join(", ")
       @update_sql = "UPDATE #{@table_name} SET #{set_clause} WHERE id = ?"
 
       super(schema)
+    end
+
+    # -------------------------------------------------------------------------
+    # Schema Synchronization Helper
+    # -------------------------------------------------------------------------
+
+    # Reads the attached Schema and automatically creates indexes on the SQLite database.
+    # It supports both standard columns and nested JSON dot-notation fields.
+    def create_indexes! : Nil
+      # 1. Single-field indexes (indexed: true, unique: true)
+      @sch.fields.each do |fd|
+        next unless fd.unique || fd.indexed
+
+        # SQLite index names must be globally unique per database
+        idx_name = "idx_#{@table_name}_#{fd.name.gsub(/[^a-zA-Z0-9_]/, '_')}"
+        unique_str = fd.unique ? "UNIQUE " : ""
+        db_col = extract_db_col(fd.name)
+
+        query = "CREATE #{unique_str}INDEX IF NOT EXISTS #{idx_name} ON #{@table_name}(#{db_col})"
+        @db.exec(query)
+      end
+
+      # 2. Compound indexes
+      @sch.schema_indexes.each do |idx|
+        idx_name = "idx_#{@table_name}_#{idx.fields.join("_").gsub(/[^a-zA-Z0-9_]/, '_')}"
+        unique_str = idx.unique ? "UNIQUE " : ""
+        db_cols = idx.fields.map { |f| extract_db_col(f) }.join(", ")
+
+        query = "CREATE #{unique_str}INDEX IF NOT EXISTS #{idx_name} ON #{@table_name}(#{db_cols})"
+        @db.exec(query)
+      end
     end
 
     # -------------------------------------------------------------------------
@@ -63,6 +96,8 @@ module Alumna
 
     # Coerces raw SQLite types into the native Crystal types Alumna expects
     private def cast_from_db(val : DB::Any, type : FieldType) : AnyData
+      return nil if val.nil?
+
       case type
       when .bool?
         case val
@@ -85,7 +120,7 @@ module Alumna
       when .array?, .hash?
         # Re-inflate complex structures stored as JSON text using the core helper
         val.is_a?(String) ? JsonHelper.from_string(val) : val.as(AnyData)
-      when .nullable?
+      when .any?
         # If the value is a string that looks like JSON, inflate it
         if val.is_a?(String) && (val.starts_with?('[') || val.starts_with?('{'))
           JsonHelper.from_string(val)
@@ -101,6 +136,8 @@ module Alumna
     # Prepares AnyData for SQLite insertion
     private def cast_to_db(val : AnyData) : DB::Any
       case val
+      when Nil
+        nil
       when Bool
         val ? 1 : 0
       when Time
@@ -125,6 +162,91 @@ module Alumna
       nil
     end
 
+    # Safely escapes dot-notation fields into SQLite JSON extraction expressions
+    private def extract_db_col(field : String) : String
+      if field.includes?('.')
+        parts = field.split('.', 2)
+        "json_extract(#{parts[0]}, '$.#{parts[1]}')"
+      else
+        field
+      end
+    end
+
+    # Fast in-memory field traversal for validating the currently merging record
+    private def extract_value(rec : Hash(String, AnyData), field : String) : AnyData
+      return rec[field]? if rec.has_key?(field)
+
+      current : AnyData = rec
+      start = 0
+
+      loop do
+        dot = field.index('.', start)
+        part = dot ? field[start...dot] : field[start..]
+        return nil unless current.is_a?(Hash(String, AnyData))
+        current = current[part]?
+        break unless dot
+        return nil if current.nil?
+        start = dot + 1
+      end
+      current
+    end
+
+    # -------------------------------------------------------------------------
+    # Uniqueness Constraints
+    # -------------------------------------------------------------------------
+
+    private def check_unique(record : Hash(String, AnyData), skip_id : String? = nil) : ServiceError?
+      # 1. Check single-field unique constraints
+      @sch.fields.each do |fd|
+        next unless fd.unique
+        val = extract_value(record, fd.name)
+        next if val.nil?
+
+        if db_has_duplicate?([fd.name], [val], skip_id)
+          return ServiceError.unprocessable("Unique constraint violation", {fd.name => "already exists"} of String => AnyData)
+        end
+      end
+
+      # 2. Check compound unique constraints
+      @sch.schema_indexes.each do |idx|
+        next unless idx.unique
+
+        vals = idx.fields.map { |f| extract_value(record, f) }
+        next if vals.any?(&.nil?)
+
+        if db_has_duplicate?(idx.fields, vals, skip_id)
+          key_name = idx.fields.join("_")
+          return ServiceError.unprocessable("Unique constraint violation", {key_name => "already exists"} of String => AnyData)
+        end
+      end
+
+      nil
+    end
+
+    private def db_has_duplicate?(fields : Array(String), vals : Array(AnyData), skip_id : String?) : Bool
+      where_clauses = [] of String
+      args = [] of DB::Any
+
+      fields.zip(vals) do |field, val|
+        db_col = extract_db_col(field)
+        where_clauses << "#{db_col} = ?"
+        args << cast_to_db(val)
+      end
+
+      if skip_id
+        where_clauses << "id != ?"
+        args << skip_id
+      end
+
+      query = "SELECT 1 FROM #{@table_name} WHERE #{where_clauses.join(" AND ")} LIMIT 1"
+
+      duplicate_found = false
+      @db.query(query, args: args) do |rs|
+        duplicate_found = true if rs.move_next
+      end
+      duplicate_found
+    end
+
     # -------------------------------------------------------------------------
     # Core Service Methods
     # -------------------------------------------------------------------------
@@ -136,6 +258,11 @@ module Alumna
     end
 
     def create(ctx : RuleContext) : Hash(String, AnyData) | ServiceError
+      # Check Uniqueness constraints against the database
+      if err = check_unique(ctx.data)
+        return err
+      end
+
       record = {} of String => AnyData
 
       # Only process keys that actually exist in our Schema (prevent SQL Injection)
@@ -184,18 +311,10 @@ module Alumna
 
       # 1. Build WHERE clauses
       filters.each do |field, conditions|
-        # Security: Schema#find_field natively parses dot-notation ("user.age").
-        # This guarantees the ENTIRE nested path exists, completely preventing SQL injection.
         fd = @sch.find_field(field)
         next unless fd
 
-        if field.includes?('.')
-          parts = field.split('.', 2)
-          db_field = "json_extract(#{parts[0]}, '$.#{parts[1]}')"
-        else
-          db_field = field
-        end
-
+        db_field = extract_db_col(field)
         is_array = fd.type.array?
 
         conditions.each do |cond|
@@ -217,7 +336,6 @@ module Alumna
             where_clauses << "#{db_field} #{op_sql} (#{placeholders})"
             arr.each { |v| args << cast_to_db(v) }
           elsif is_array && cond.op.eq?
-            # Check if value exists inside the JSON array
             where_clauses << "EXISTS (SELECT 1 FROM json_each(#{db_field}) WHERE value = ?)"
             args << cast_to_db(cond.value)
           elsif is_array && cond.op.ne?
@@ -250,9 +368,8 @@ module Alumna
           sort_clauses = sort.compact_map do |(f, dir)|
             dir_sql = dir == 1 ? "ASC" : "DESC"
             if f.includes?('.')
-              next unless @sch.find_field(f) # Full-path schema validation!
-              parts = f.split('.', 2)
-              "json_extract(#{parts[0]}, '$.#{parts[1]}') #{dir_sql}"
+              next unless @sch.find_field(f)
+              "#{extract_db_col(f)} #{dir_sql}"
             else
               next unless f == "id" || @sch.find_field(f)
               "#{f} #{dir_sql}"
@@ -286,14 +403,17 @@ module Alumna
       id = ctx.id
       return ServiceError.bad_request("ID required for update") unless id
 
-      args = [] of DB::Any
       record = ctx.data.dup
+      record["id"] = id
 
-      # Iterate strictly over the pre-compiled schema fields. If the client omitted it,
-      # we intentionally set it to nil to replace the whole row.
+      if err = check_unique(record, skip_id: id)
+        return err
+      end
+
+      args = [] of DB::Any
       @columns_to_update.each do |col|
         val = record[col]?
-        args << (val.nil? ? nil : cast_to_db(val))
+        args << cast_to_db(val) # Properly translates nil to NULL in SQLite
       end
       args << id
 
@@ -301,7 +421,6 @@ module Alumna
 
       return ServiceError.not_found if result.rows_affected == 0
 
-      record["id"] = id
       record
     end
 
@@ -309,20 +428,30 @@ module Alumna
       id = ctx.id
       return ServiceError.bad_request("ID required for patch") unless id
 
-      record = ctx.data.dup
-      record.delete("id")
+      # Fetch existing record to ensure compound unique constraints can be properly validated
+      # against the merged data state, even if the patch payload only supplies 1 field.
+      existing = fetch_by_id(id)
+      return ServiceError.not_found unless existing
 
-      columns = record.keys
-      return ServiceError.bad_request("No data to patch") if columns.empty?
+      record_patch = ctx.data.dup
+      record_patch.delete("id")
 
-      # Ensure we only patch columns that exist in the schema to prevent SQL Injection
+      columns = record_patch.keys
+      return existing if columns.empty?
+
       columns.each do |col|
         return ServiceError.bad_request("Unknown column: #{col}") unless @sch.find_field(col)
       end
 
+      merged = existing.merge(record_patch)
+
+      if err = check_unique(merged, skip_id: id)
+        return err
+      end
+
       set_clause = columns.map { |c| "#{c} = ?" }.join(", ")
       args = [] of DB::Any
-      columns.each { |col| args << cast_to_db(record[col]) }
+      columns.each { |col| args << cast_to_db(record_patch[col]) }
       args << id
 
       query = "UPDATE #{@table_name} SET #{set_clause} WHERE id = ?"
@@ -330,7 +459,7 @@ module Alumna
 
       return ServiceError.not_found if result.rows_affected == 0
 
-      # Patch needs to return the *fully merged* record, not just the partial data
+      # Return the fully merged record representation
       fetch_by_id(id) || ServiceError.internal("Record not found after patch")
     end
   end
