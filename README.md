@@ -85,6 +85,9 @@ app = Alumna::App.new
 # Instantiate the adapter with the DB, table name, and schema
 product_service = Alumna::SqliteAdapter.new(DB_CONNECTION, "products", ProductSchema)
 
+# Automatically generate and apply database indexes based on your Schema
+product_service.create_indexes!
+
 # Mount it to the router
 app.use("/products", product_service)
 
@@ -108,6 +111,8 @@ The adapter automatically translates Alumna `FieldType`s to SQLite column types.
 | `.time` | `TEXT` | Stores as strict ISO8601 strings (RFC 3339). |
 | `.bytes` | `BLOB` | Native binary blob streaming. |
 | `.hash` / `.array` | `TEXT` | Automatically serialized/deserialized to JSON strings. |
+
+**Nullable Fields:** Alumna schemas map missing fields to `NULL` dynamically. If you declare a field with `nullable: true`, the adapter safely translates explicit Crystal `Nil` values directly to SQLite `NULL` on writes, and securely parses them back to `nil` on reads.
 
 ---
 
@@ -173,6 +178,9 @@ When reading or writing complex nested `Hash` or `Array` fields, the adapter byp
 
 ### Pre-compiled Queries
 Static queries (`GET /:id`, `PUT`, `DELETE`) are pre-compiled into strings exactly once when the server boots. This completely eliminates SQL string-builder allocations on standard endpoints.
+
+### Uniqueness Constraints
+If your schema defines `unique: true` on a field or utilizes compound indexes via `.index(["tenant_id", "email"], unique: true)`, the adapter automatically intercepts duplicate payloads. Instead of allowing SQLite to throw a hard constraint Exception (resulting in a 500 Internal Server Error), the adapter gracefully rejects the payload with a structured `422 Unprocessable Entity` ("already exists").
 
 ---
 
