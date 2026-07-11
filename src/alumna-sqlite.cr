@@ -22,7 +22,9 @@ module Alumna
     @fetch_col_fds : Array(FieldDescriptor?)
 
     # Pre-compiled SQL strings and keys for uniqueness checks
-    @unique_fields : Array(FieldDescriptor)
+    @unique_fields : Array({String, FieldDescriptor})
+    @indexed_fields : Array({String, FieldDescriptor})
+
     @unique_sqls_no_skip : Array(String)
     @unique_sqls_with_skip : Array(String)
 
@@ -66,12 +68,14 @@ module Alumna
       end
       @insert_sql = "INSERT INTO #{@table_name} (#{@columns_to_update.join(", ")}) VALUES (#{placeholders})"
 
-      @unique_fields = @sch.fields.select(&.unique)
+      @unique_fields = @sch.unique_fields
+      @indexed_fields = @sch.indexed_fields
+
       @unique_sqls_no_skip = Array(String).new(initial_capacity: @unique_fields.size)
       @unique_sqls_with_skip = Array(String).new(initial_capacity: @unique_fields.size)
 
-      @unique_fields.each do |fd|
-        db_col = extract_db_col(fd.name)
+      @unique_fields.each do |(path, fd)|
+        db_col = extract_db_col(path)
         @unique_sqls_no_skip << "SELECT 1 FROM #{@table_name} WHERE #{db_col} = ? LIMIT 1"
         @unique_sqls_with_skip << "SELECT 1 FROM #{@table_name} WHERE #{db_col} = ? AND id != ? LIMIT 1"
       end
@@ -109,11 +113,10 @@ module Alumna
     # -------------------------------------------------------------------------
 
     def create_indexes! : Nil
-      @sch.fields.each do |fd|
-        next unless fd.unique || fd.indexed
-        idx_name = "idx_#{@table_name}_#{fd.name.gsub(SAFE_NAME_RE, '_')}"
+      @indexed_fields.each do |(path, fd)|
+        idx_name = "idx_#{@table_name}_#{path.gsub(SAFE_NAME_RE, '_')}"
         unique_str = fd.unique ? "UNIQUE " : ""
-        db_col = extract_db_col(fd.name)
+        db_col = extract_db_col(path)
         @db.exec("CREATE #{unique_str}INDEX IF NOT EXISTS #{idx_name} ON #{@table_name}(#{db_col})")
       end
 
@@ -290,9 +293,9 @@ module Alumna
     # -------------------------------------------------------------------------
 
     private def check_unique(record : Hash(String, AnyData), skip_id : String? = nil) : ServiceError?
-      # 1. Single-field fast path
-      @unique_fields.each_with_index do |fd, i|
-        val = extract_value(record, fd.name)
+      # 1. Single-field fast path (now natively includes nested hashes)
+      @unique_fields.each_with_index do |(path, fd), i|
+        val = extract_value(record, path)
         next if val.nil?
 
         duplicate = if skip_id
@@ -302,7 +305,7 @@ module Alumna
                     end
 
         if duplicate
-          return ServiceError.unprocessable("Unique constraint violation", {fd.name => "already exists"} of String => AnyData)
+          return ServiceError.unprocessable("Unique constraint violation", {path => "already exists"} of String => AnyData)
         end
       end
 
@@ -317,9 +320,7 @@ module Alumna
           idx.fields.each do |f|
             v = extract_value(record, f)
             if v.nil?
-              # LCOV_EXCL_START - kcov wrongly reports on this line, while reporting coverage for the `break` right after
               missing_val = true
-              # LCOV_EXCL_STOP
               break
             end
             args << cast_to_db(v)
