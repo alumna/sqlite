@@ -320,7 +320,9 @@ module Alumna
           idx.fields.each do |f|
             v = extract_value(record, f)
             if v.nil?
+              # LCOV_EXCL_START - kcov wrongly reports this assignment as uncovered while reporting `break` as covered
               missing_val = true
+              # LCOV_EXCL_STOP
               break
             end
             args << cast_to_db(v)
