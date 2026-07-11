@@ -174,7 +174,8 @@ module Alumna
         end
       when .time?
         case val
-        when Time   then val
+        when Time then val
+          # Prevent unhandled 500s from corrupt or legacy dates in the database
         when String then Time::Format::RFC_3339.parse(val) rescue nil
         else             nil
         end
@@ -381,15 +382,15 @@ module Alumna
       filters = q.typed_filters(@sch)
       return filters if filters.is_a?(ServiceError)
 
-      args = Array(DB::Any).new(initial_capacity: filters.size * 4)
+      # Increased heuristic to accommodate typical $in conditions safely
+      args = Array(DB::Any).new(initial_capacity: filters.size * 8)
 
-      # Declared before String.build so the q.select branch can update them
-      # via closure capture; map_row reads the final values after the block.
       col_names = @fetch_col_names
       col_fds = @fetch_col_fds
       id_idx = 0
 
-      query = String.build(capacity: 256) do |sql|
+      # Increased capacity to 512 to prevent buffer doubling on medium-to-large queries
+      query = String.build(capacity: 512) do |sql|
         sql << "SELECT "
 
         if fields = q.select
@@ -406,11 +407,14 @@ module Alumna
               built_names << "id"
               built_fds << nil
               sql << "id"
-            elsif fd = @sch.find_field(c)
+            elsif @columns_to_update.includes?(c)
+              fd = @sch.find_field(c)
               sql << ", " if built_names.size > 0
               built_names << c
               built_fds << fd
               sql << c
+            else
+              return ServiceError.bad_request("Invalid select field: #{c}")
             end
           end
 
@@ -435,7 +439,9 @@ module Alumna
         filters.each do |field, conditions|
           next if conditions.empty?
           fd = conditions.first.fd
-          next unless fd
+
+          # Strictly prevent silently dropping filters for unknown fields
+          return ServiceError.bad_request("Unknown query field: #{field}") unless fd
 
           dot_idx = field.index('.')
           is_array = fd.type.array?
@@ -486,18 +492,18 @@ module Alumna
           first_sort = true
           sort.each do |(f, dir)|
             dot_idx = f.index('.')
-            valid_col = dot_idx ? !@sch.find_field(f).nil? : (f == "id" || !@sch.find_field(f).nil?)
+            valid_col = dot_idx ? !@sch.find_field(f).nil? : (f == "id" || @columns_to_update.includes?(f))
 
-            if valid_col
-              sql << (first_sort ? " ORDER BY " : ", ")
-              if dot_idx
-                write_db_col(sql, f, dot_idx)
-              else
-                sql << f
-              end
-              sql << (dir == 1 ? " ASC" : " DESC")
-              first_sort = false
+            return ServiceError.bad_request("Unknown sort field: #{f}") unless valid_col
+
+            sql << (first_sort ? " ORDER BY " : ", ")
+            if dot_idx
+              write_db_col(sql, f, dot_idx)
+            else
+              sql << f
             end
+            sql << (dir == 1 ? " ASC" : " DESC")
+            first_sort = false
           end
         end
 
@@ -558,7 +564,9 @@ module Alumna
       columns = Array(String).new(initial_capacity: ctx.data.size)
       ctx.data.each do |k, v|
         next if k == "id"
-        return ServiceError.bad_request("Unknown column: #{k}") unless @sch.find_field(k)
+        # Validate solely against top-level columns without triggering dot-notation scans
+        return ServiceError.bad_request("Unknown column: #{k}") unless @columns_to_update.includes?(k)
+
         existing[k] = v
         columns << k
       end
@@ -571,6 +579,8 @@ module Alumna
 
       args = Array(DB::Any).new(initial_capacity: columns.size + 1)
 
+      # If the column count matches, we can safely reuse the pre-compiled full UPDATE statement
+      # because we already verified all columns exist in @columns_to_update
       if columns.size == @columns_to_update.size
         query = @update_sql
         @columns_to_update.each { |c| args << cast_to_db(existing[c]) }
