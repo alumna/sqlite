@@ -180,7 +180,9 @@ When reading or writing complex nested `Hash` or `Array` fields, the adapter byp
 Static queries (`GET /:id`, `PUT`, `DELETE`) are pre-compiled into strings exactly once when the server boots. This completely eliminates SQL string-builder allocations on standard endpoints.
 
 ### Uniqueness Constraints
-If your schema defines `unique: true` on a field or utilizes compound indexes via `.index(["tenant_id", "email"], unique: true)`, the adapter automatically intercepts duplicate payloads. Instead of allowing SQLite to throw a hard constraint Exception (resulting in a 500 Internal Server Error), the adapter gracefully rejects the payload with a structured `422 Unprocessable Entity` ("already exists").
+If your schema defines `unique: true` on a field (including deeply nested JSON fields), or utilizes compound indexes via `.index(["tenant_id", "email"], unique: true)`, the adapter automatically intercepts duplicate payloads. 
+
+Behind the scenes, `create_indexes!` natively translates nested paths into SQLite `json_extract` indexes. During writes, instead of allowing SQLite to throw a hard constraint Exception (resulting in a 500 Internal Server Error), the adapter gracefully rejects the payload with a structured `422 Unprocessable Entity` (e.g., `{"profile.handle": "already exists"}`).
 
 ---
 

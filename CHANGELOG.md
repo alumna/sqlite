@@ -1,5 +1,21 @@
 # Alumna Backend changelog
 
+## 1.2.0 - 2026-07-11
+
+### Added
+* **schema:** Native SQLite support for deeply nested unique constraints. By leveraging Alumna Backend v0.5.7, the adapter now automatically generates `CREATE UNIQUE INDEX` statements with `json_extract` for any nested hash field marked with `unique: true`.
+
+### Changed
+* **adapter:** The `patch` method now strictly validates columns against the flat `@columns_to_update` array, replacing the previous dot-notation tree-scanning logic. This ensures exact column matching with significantly less CPU overhead.
+
+### Fixed
+* **security:** Query parameters (`$select`, `$sort`, and `$filter`) referencing unknown fields are no longer silently ignored. They now explicitly trigger a `400 Bad Request`, preventing clients from bypassing intended filters.
+* **resilience:** `cast_from_db` now safely rescues `Time::Format::Error` when encountering corrupt or legacy string dates in the database, mapping them to `nil` instead of crashing the process with a `500 Internal Server Error`.
+
+### Performance
+* **adapter:** `create` and `patch` operations now have optimized calculation their `Hash` and `Array` initial capacities, eliminating mid-flight memory reallocations.
+* **query:** Increased the internal `String.build` capacity for SQL generation from 256 to 512 bytes, reducing buffer doubling on complex queries.
+
 ## 1.1.0 - 2026-07-10
 
 ### Added

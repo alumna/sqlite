@@ -2,6 +2,7 @@ require "alumna"
 require "sqlite3"
 require "json"
 
+# version 1.2.0
 module Alumna
   class SqliteAdapter < Service
     SAFE_NAME_RE = /[^a-zA-Z0-9_]/
